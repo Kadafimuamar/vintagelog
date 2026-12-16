@@ -151,6 +151,15 @@ def is_disallowed_host(hostname: str) -> bool:
     host = hostname.lower().strip("[]").rstrip(".")
     if not host or "%" in host:
         return True
+    if ":" not in host and not host.isascii():
+        # Resolution IDNA-maps Unicode hosts to ASCII ("127。0。0。1" and
+        # fullwidth "ｌｏｃａｌｈｏｓｔ" resolve as 127.0.0.1 / localhost),
+        # so classify the mapped form, not the spelling in the URL. A host
+        # that cannot be IDNA-encoded cannot be resolved as written either.
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return True
     if host == "localhost" or host.endswith(".localhost"):
         return True
     if ":" in host:
