@@ -150,6 +150,13 @@ class DisallowedHostTest(unittest.TestCase):
             "fe80::1",
             "fd00::1",
             "ff02::1",
+            # IDNA-mapped spellings resolve to the literal above them.
+            "127。0。0。1",
+            "127．0．0．1",
+            "127｡0｡0｡1",
+            "１２７.0.0.1",
+            "ｌｏｃａｌｈｏｓｔ",
+            "api。localhost",
         ):
             self.assertTrue(http.is_disallowed_host(host), host)
 
@@ -161,6 +168,7 @@ class DisallowedHostTest(unittest.TestCase):
             "169.253.0.1",
             "64:ff9b::808:808",
             "2606:4700:4700::1111",
+            "münchen.de",
         ):
             self.assertFalse(http.is_disallowed_host(host), host)
 
@@ -175,6 +183,7 @@ class DisallowedHostTest(unittest.TestCase):
             "https://169.254.169.254/latest/meta-data/",
             "https://127.0.0.1/admin",
             "https://[fe80::1]/x",
+            "https://127。0。0。1/admin",
         ):
             with self.assertRaises(ValueError, msg=url):
                 fetch(url, attempts=1, opener=opener, sleep=lambda _s: None)
@@ -188,6 +197,7 @@ class DisallowedHostTest(unittest.TestCase):
             "https://127.0.0.1/admin",
             "https://[fe80::1]/x",
             "https://localhost./x",
+            "https://127。0。0。1/admin",
         ):
             self.assertIsNone(
                 handler.redirect_request(req, None, 302, "Found", {}, target), target
