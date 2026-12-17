@@ -118,10 +118,6 @@ class PaginationHeaderTest(unittest.TestCase):
         self.assertEqual(seen[2][1], {})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DisallowedHostTest(unittest.TestCase):
     def test_private_loopback_and_link_local_literals_are_disallowed(self) -> None:
         for host in (
@@ -216,3 +212,7 @@ class DisallowedHostTest(unittest.TestCase):
             )
         self.assertEqual(calls, ["https://api.example.test/data"])
         self.assertFalse(res.ok)
+
+
+if __name__ == "__main__":
+    unittest.main()
