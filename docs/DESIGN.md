@@ -27,6 +27,8 @@ A `vintagelog` store is a plain directory (typically tracked on an orphan Git br
 - **Compact confirmation receipts (schema 3)**: Equivalent repeat observations (`value`, `value_norm`, `validation`, and `issues` matching the immediate chronological predecessor) are recorded compactly in `receipts/<source>/<YYYY-MM>.jsonl` referencing `(base_run_id, base_source_order)` and hydrated on read into full observation records. Deduplication happens only when deriving the query view or revision log, so a late out-of-order intervening value never hides a subsequent repeat confirmation.
 - **Single-writer advisory lock (POSIX)**: A store supports one writer at a time on POSIX systems (Linux, macOS). `Store.lock()` (acquired automatically by `collect.run()`, `collect.process()`, `Store.transaction()`, and direct store writes) takes a non-blocking exclusive POSIX advisory lock (`fcntl.flock` on the store directory descriptor) across the full recover/verify → collect → finalize critical section, with per-thread reentrancy and fork safety, failing cleanly with `StoreIntegrityError` (CLI exit code `2`) if another writer or reader holds the lock or if POSIX `fcntl` is unavailable. Legacy `.vintagelog.lock` files remain excluded from manifest tracking.
 - **On-disk transaction journal and crash recovery (schema 3)**: Collection entry points (`collect.run`, `collect.process`) and `Store.commit_source_obs` record pre-images under `.vintagelog-txn/` before modifying store files and catch `BaseException` (including `KeyboardInterrupt`). Rollback keeps the journal and all backups in `.vintagelog-txn/` until every file restore finishes and the restored `manifest.json` verifies; if a restore fails partway or an interruption bypasses in-process cleanup, `Store.recover_if_needed()` retries recovery automatically at the next writer entry point while preserving fail-closed rejection for unrelated corruption.
+- **Writes reach the disk in order**: every store file, transaction journal entry and backup is written to a temporary file, flushed with `fsync`, renamed into place, and its directory flushed before the next write starts. New directories and removals (rolled-back files, the finished `.vintagelog-txn/`) are flushed the same way, so after a power loss the journal on disk always describes the files on disk. Raw archives are linked into place; where the filesystem refuses hard links (`EPERM`, `EXDEV`, `ENOTSUP`), the archive is created in place, and an archive that already exists is accepted only when it holds the same body. `manifest.json` takes each file's size, digest and row count from a single read.
+- **One record per key**: each `(run_id, source_order)` pair appears once per source across observations and receipts. Reads raise `StoreIntegrityError` and `vintagelog verify` reports a duplicate. A collection that reuses a run id must carry the same value for each record it already stored; a different value is refused instead of being dropped as a repeat.
 
 ## 2. Observation record schema
 
@@ -45,7 +47,7 @@ Every line in `obs/<source>/<YYYY-MM>.jsonl` is a canonical JSON object (sorted 
 | `reference_period` | `str \| null` | Optional calendar or macro reference period (e.g. `2026-Q3`, `2026-10`, `2026-11-06`). |
 | `published_time` | `str \| null` | UTC ISO-8601 instant the provider states it published the value, if reported. |
 | `collected_time` | `str` | UTC ISO-8601 instant with microsecond precision (`.ffffffZ`) when the response was received. |
-| `first_observed_time` | `str` | First UTC ISO-8601 microsecond instant this collector saw this value/validation state. |
+| `first_observed_time` | `str` | First UTC ISO-8601 microsecond instant this collector saw this state (value, normalised value and unit, validation and issues). |
 | `available_time` | `str` | Earliest instant a live consumer could have known this row. Always equals `first_observed_time`, never earlier. |
 | `assumed_available_time` | `str` | **Estimate for historical analysis only** (see rules below). |
 | `backfill` | `bool` | `true` for explicit backfill requests or older valid rows in a multi-row response; `false` for live newest valid observations and failed rows. |
@@ -69,7 +71,7 @@ Every line in `obs/<source>/<YYYY-MM>.jsonl` is a canonical JSON object (sorted 
 
 ### Subsecond precision and parsed UTC comparisons
 
-- Receipt instants (`collected_time`, `first_observed_time`, `available_time`, `received_at`) and decision instants (`decision_time`, `known_from`) are stored with microsecond precision (`.ffffffZ`) in Python and microsecond-formatted millisecond precision (`.sss000Z`) in the Cloudflare Worker.
+- Receipt instants (`collected_time`, `first_observed_time`, `available_time`, `received_at`) and decision instants (`decision_time`, `known_from`) are stored with microsecond precision (`.ffffffZ`). The Cloudflare Worker's clock counts whole milliseconds and reports `.sssZ`; the collector stores a Worker `received_at` as the end of that millisecond (`.sss` + 1 ms), so a Worker receipt is never known before the response arrived. Older Workers padded the value to `.sss000Z`; those values are treated the same way. A fraction with non-zero digits after the third is kept as given.
 - All comparisons parse timestamps into UTC `datetime` instants rather than comparing raw strings. Offset ISO-8601 inputs (such as `2026-01-02T11:00:00-01:00`) are converted to UTC before comparison.
 - **Strict-mode rule for second-only rows (schema 1 / legacy)**: A stored row whose receipt or availability timestamp lacks fractional seconds (e.g. `2026-01-02T12:00:00Z`) may have been floored from a later subsecond instant within that second. In strict mode (`basis="observed"`, and for revision gating under `basis="assumed"`), such rows become eligible at the **next whole second** (`parsed + 1s`). Rows stored with explicit fractional seconds (including `.000000Z`) are eligible at their exact parsed UTC instant.
 
@@ -77,7 +79,7 @@ Every line in `obs/<source>/<YYYY-MM>.jsonl` is a canonical JSON object (sorted 
 
 When a source returns a batch of observations at `received_at`:
 
-1. Negative or non-finite `assumed_lag` values are rejected at configuration and `Source` construction time.
+1. Negative or non-finite `assumed_lag` values are rejected at configuration and `Source` construction time. A source that sets no `assumed_lag` has none: its backfilled rows are not dated from `event_time` at all (rule 5).
 2. Live vs. backfill classification is decided **per series from valid rows only**: one invalid row (such as a future-dated `event_in_future` record) cannot become the batch maximum or reclassify valid live rows as backfill.
 3. A row is marked `backfill = true` **only** when either:
    - the run explicitly fetched `source.backfill_url` (`backfill_provenance = "explicit_backfill"`), or
@@ -85,6 +87,8 @@ When a source returns a batch of observations at `received_at`:
 4. A genuinely delayed live newest valid observation (`received_at - event_time > source.stale_after`) is flagged with `"stale"` in `issues`, **not** marked as `backfill = true`: its `assumed_available_time` remains `received_at` so a live publication outage is never silently backdated.
 5. For `backfill = true` rows, explicit `published_time` (when present) acts as a lower bound on assumed availability:
    `assumed_available_time = min(max(event_time + source.assumed_lag, published_time), received_at)`.
+   When the source sets no `assumed_lag`, `event_time` is no evidence of when a value was public, so
+   `assumed_available_time = min(published_time, received_at)`, or `received_at` when there is no `published_time`.
    Contradictory provider clocks (`published_time < event_time` or `published_time > received_at`) are flagged with `"published_before_event"` and `"published_after_received"` in `issues`.
 6. `available_time` is **always** `first_observed_time` (never backdated).
 
@@ -112,8 +116,9 @@ For any query instant `t` (UTC):
 
 Given eligible rows (`known_from <= t`):
 
+- Receipts are equivalent only when their whole state matches: `value`, `value_norm`, `unit_norm`, `validation` and `issues`. A receipt that changes only the normalised value or unit (for example after a `scale` or `unit_norm` change in the config) is a new state that queries return from its own receipt time. Values are compared by JSON type as well as content, so `true`, `1` and `1.0` are different values and a change between them is a revision.
 - Eligibility is evaluated before equivalent eligible receipts are collapsed, so a precise confirmation remains visible even beside an earlier legacy second-only receipt whose `+1s` strict guard has not yet opened (while full receipt order still identifies revisions under `basis="assumed"`).
-- **Committed queries**: `load.rows()` and `vintagelog asof` materialize a manifest-verified snapshot, taking a shared POSIX directory lock bounded by `read_timeout` (CLI `--read-timeout`, default `60` seconds) when POSIX locking is available, hashing the exact bytes read for each consumed observation, receipt, and status file against `manifest.json`, and retrying once on a transient digest mismatch before raising `StoreIntegrityError`. On platforms without POSIX `fcntl`, read-only queries still verify every consumed file against the committed manifest.
+- **Committed queries**: `load.rows()`, `vintagelog asof` and `vintagelog check` (including its run history) materialize a manifest-verified snapshot, taking a shared POSIX directory lock bounded by `read_timeout` (CLI `--read-timeout`, default `60` seconds) when POSIX locking is available, hashing the exact bytes read for each consumed observation, receipt, and status file against `manifest.json`, and retrying once on a transient digest mismatch before raising `StoreIntegrityError`. On platforms without POSIX `fcntl`, read-only queries still verify every consumed file against the committed manifest.
 - `vintage_as_of(rows, t, basis)` returns, per parsed UTC `event_time`, the latest eligible row in canonical receipt order with query-eligible `revises`, `basis`, and `is_estimate` metadata, sorted ascending by UTC `event_time`.
 - `as_of(rows, t, basis)` returns the last element of `vintage_as_of(rows, t, basis)`, or `None`.
 
@@ -159,7 +164,7 @@ Given eligible rows (`known_from <= t`):
 
 ## 6. Optional Cloudflare Worker & GitHub OIDC hand-off
 
-`worker/worker.js` fetches HTTPS URLs listed in `VINTAGELOG_SOURCES` on its Cron Trigger after validating safe unique source IDs and every URL against `VINTAGELOG_ALLOWED_ORIGINS` (rejecting embedded URL credentials, disallowed/private hosts including trailing-dot `localhost.` and IPv6 `fe80::/10`/`fc00::/7`, and all HTTP redirects) and stores unparsed raw responses (schema 2, microsecond-formatted timestamps, collision-resistant run IDs) in `VINTAGELOG_KV` with a 90-day TTL (configurable via `KEEP_S`, which must be an integer `>= 60`).
+`worker/worker.js` fetches HTTPS URLs listed in `VINTAGELOG_SOURCES` on its Cron Trigger after validating safe unique source IDs and every URL against `VINTAGELOG_ALLOWED_ORIGINS` (rejecting embedded URL credentials, disallowed/private hosts including trailing-dot `localhost.` and IPv6 `fe80::/10`/`fc00::/7`, and all HTTP redirects) and stores unparsed raw responses (schema 2, millisecond timestamps, collision-resistant run IDs) in `VINTAGELOG_KV` with a 90-day TTL (configurable via `KEEP_S`, which must be an integer `>= 60`).
 
 - **Single-page Worker fetches**: `worker/worker.js` fetches one configured URL per source and does **not** follow pagination links. When `ingest_worker_run()` replays a paginated source (`max_pages > 1`), pagination is capped to 1 page while still recording `coverage` metadata and `coverage_truncated` warnings whenever `next_page` reports remaining pages. Use direct runner collection (`vintagelog collect` or `--backfill`) to fetch multi-page history.
 
