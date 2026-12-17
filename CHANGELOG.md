@@ -2,6 +2,10 @@
 
 All notable changes to `vintagelog` will be documented in this file.
 
+## Unreleased
+
+- Direct collection now refuses redirects by default, matching the Worker: a configured source whose URL redirects will fail until its URL is updated to the final destination.
+
 ## 0.1.2 — 2026-12-16
 
 Security fixes for request headers. Upgrading is recommended for anyone who configures source headers or runs the Worker.
